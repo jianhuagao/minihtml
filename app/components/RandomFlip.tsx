@@ -1,556 +1,353 @@
-// components/RandomFlip.tsx
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRef, useState, type CSSProperties } from "react";
+import { Celebrate, Icon, Star } from "./Art";
+import { play } from "../sound";
 
-/* ========== 密码学安全随机数 ========== */
-function getCryptoObj(): Crypto | undefined {
-  if (typeof window === "undefined") return undefined;
-  return window.crypto || (window as unknown as { msCrypto?: Crypto }).msCrypto;
-}
-
-function randomBelow(n: number): number {
-  if (n <= 1) return 0;
-  const c = getCryptoObj();
-  if (c && c.getRandomValues) {
-    const limit = Math.floor(0x100000000 / n) * n;
-    const buf = new Uint32Array(1);
-    let x: number;
-    do {
-      c.getRandomValues(buf);
-      x = buf[0];
-    } while (x >= limit);
-    return x % n;
-  }
-  return Math.floor(Math.random() * n);
-}
-
-function randomFloat(): number {
-  const c = getCryptoObj();
-  if (c && c.getRandomValues) {
-    const buf = new Uint32Array(1);
-    c.getRandomValues(buf);
-    return buf[0] / 4294967296;
-  }
-  return Math.random();
-}
-
-function shuffle<T>(arr: T[]): T[] {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = randomBelow(i + 1);
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-function gridCols(n: number): number {
-  if (n <= 0) return 1;
-  return Math.min(5, Math.ceil(Math.sqrt(n)));
-}
-
-const NUMBER_RE = /^-?\d+(\.\d+)?$/;
 const MAX_COUNT = 36;
+const NUMBER = /^-?\d+(\.\d+)?$/;
 
-export default function RandomFlip({ onBack }: { onBack?: () => void }) {
-  const [count, setCount] = useState(9);
-  const [countText, setCountText] = useState("9");
-  const [minText, setMinText] = useState("1");
-  const [maxText, setMaxText] = useState("2000");
-  const [values, setValues] = useState<string[]>(() => Array(9).fill(""));
-  const [tip, setTip] = useState("");
+// Draw 53 random bits so even intervals wider than 2^32 have a nonzero limit.
+function randomBelow(n: number) {
+  if (n <= 1) return 0;
+  const limit = Math.floor(2 ** 53 / n) * n;
+  const bits = new Uint32Array(2);
+  let value;
+  do {
+    crypto.getRandomValues(bits);
+    value = (bits[0] >>> 11) * 2 ** 32 + bits[1];
+  } while (value >= limit);
+  return value % n;
+}
 
-  const [phase, setPhase] = useState<"setup" | "board">("setup");
+function shuffle(values: string[]) {
+  const cards = [...values];
+  for (let i = cards.length - 1; i > 0; i--) {
+    const j = randomBelow(i + 1);
+    [cards[i], cards[j]] = [cards[j], cards[i]];
+  }
+  return cards;
+}
+
+function columns(count: number) {
+  if (count === 3) return 3;
+  return Math.ceil(Math.sqrt(count));
+}
+
+export default function RandomFlip() {
+  const [quantity, setQuantity] = useState("9");
+  const count = Math.min(
+    MAX_COUNT,
+    Math.max(1, Math.trunc(Number(quantity)) || 1),
+  );
+  const [min, setMin] = useState("1");
+  const [max, setMax] = useState("2000");
+  const [values, setValues] = useState<string[]>(Array(MAX_COUNT).fill(""));
+  const [error, setError] = useState("");
+  const inputs = useRef<(HTMLInputElement | null)[]>([]);
   const [deck, setDeck] = useState<string[]>([]);
-  const [flipped, setFlipped] = useState<boolean[]>([]);
-  const [sortedTags, setSortedTags] = useState<string[]>([]);
+  const [round, setRound] = useState(0);
+  const [open, setOpen] = useState<boolean[]>([]);
+  const [wave, setWave] = useState(false);
+  const filled = values.slice(0, count).filter((v) => v.trim()).length;
 
-  const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
-
-  const applyCount = useCallback((n: number) => {
-    const clamped = Math.max(1, Math.min(MAX_COUNT, n));
-    setCount(clamped);
-    setValues((prev) => {
-      if (prev.length === clamped) return prev;
-      const next = prev.slice(0, clamped);
-      while (next.length < clamped) next.push("");
-      return next;
-    });
-  }, []);
-
-  const handleCountChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const raw = e.target.value;
-    setCountText(raw);
-    const n = parseInt(raw, 10);
-    if (!isNaN(n) && n >= 1 && n <= MAX_COUNT) applyCount(n);
-  };
-
-  const handleCountBlur = () => {
-    let n = parseInt(countText, 10);
-    if (isNaN(n) || n < 1) n = 1;
-    if (n > MAX_COUNT) n = MAX_COUNT;
-    applyCount(n);
-    setCountText(String(n));
-  };
-
-  const handleValueChange = (idx: number, v: string) => {
-    setValues((prev) => {
-      const next = [...prev];
-      next[idx] = v;
-      return next;
-    });
-  };
-
-  const handleKeyDown = (
-    e: React.KeyboardEvent<HTMLInputElement>,
-    idx: number,
-  ) => {
-    if (e.key !== "Enter") return;
-    e.preventDefault();
-    if (idx < count - 1) inputRefs.current[idx + 1]?.focus();
-    else start();
-  };
-
-  /* ---------- 随机填充（从小到大排序） ---------- */
-  const handleRandomFill = () => {
-    let mn = parseFloat(minText);
-    let mx = parseFloat(maxText);
-
-    if (isNaN(mn) || isNaN(mx)) {
-      setTip("请输入有效的范围数字");
+  function fill() {
+    const a = min.trim(),
+      b = max.trim();
+    if (![a, b].every((v) => NUMBER.test(v) && v.length <= 12)) {
+      setError("范围请填写不超过 12 个字符的数字");
       return;
     }
-    if (mn > mx) {
-      [mn, mx] = [mx, mn];
-      setMinText(String(mn));
-      setMaxText(String(mx));
+    const lo = Math.min(+a, +b),
+      hi = Math.max(+a, +b);
+    if (+a > +b) {
+      setMin(b);
+      setMax(a);
     }
-    setTip("");
-
-    const isInt = Number.isInteger(mn) && Number.isInteger(mx);
-    const arr: number[] = [];
-    for (let i = 0; i < count; i++) {
-      let val: number;
-      if (isInt) {
-        val = mn + randomBelow(mx - mn + 1);
-      } else {
-        val = mn + randomFloat() * (mx - mn);
-        val = Math.round(val * 100) / 100;
-      }
-      arr.push(val);
-    }
-    arr.sort((a, b) => a - b);
-    setValues(arr.map(String));
-  };
-
-  const handleClear = () => {
-    setValues((prev) => prev.map(() => ""));
-    setTip("");
-    inputRefs.current[0]?.focus();
-  };
-
-  /* ---------- 开始 ---------- */
-  const start = () => {
-    const n = count;
-    const raw = values.slice(0, n);
-
-    if (raw.length !== n || raw.some((v) => v.trim() === "")) {
-      setTip("请把每个数字都填完整");
+    const scale = Number.isInteger(lo) && Number.isInteger(hi) ? 1 : 100;
+    // Compare candidates in input units so floating point rounding
+    // cannot exclude an endpoint like 0.29 or include a value outside it.
+    let start = Math.round(lo * scale);
+    let end = Math.round(hi * scale);
+    if (start / scale < lo) start++;
+    if (end / scale > hi) end--;
+    if (start > end) {
+      setError("范围内没有可用数值，随机小数最多保留两位");
       return;
     }
-    const trimmed = raw.map((v) => v.trim());
-    if (trimmed.some((v) => !NUMBER_RE.test(v))) {
-      setTip("只能填写数字（可带负号和小数点）");
+    const numbers = Array.from(
+      { length: count },
+      () => (start + randomBelow(end - start + 1)) / scale,
+    )
+      .sort((x, y) => x - y)
+      .map(String);
+    setValues([...numbers, ...values.slice(count)]);
+    setError("");
+    return numbers;
+  }
+
+  function deal(cards: string[]) {
+    play("flip");
+    setError("");
+    setWave(false);
+    setOpen(Array(count).fill(false));
+    setDeck(shuffle(cards));
+    setRound(round + 1);
+    window.scrollTo(0, 0);
+  }
+
+  function start() {
+    const cards = filled ? values.slice(0, count).map((v) => v.trim()) : fill();
+    if (!cards) return;
+    const bad = cards.findIndex((v) => !NUMBER.test(v));
+    if (bad !== -1) {
+      setError(
+        cards[bad]
+          ? "请填写有效数字，可带负号和小数点"
+          : "请填完剩余数字，或使用随机填充",
+      );
+      inputs.current[bad]?.focus();
       return;
     }
+    deal(cards);
+  }
 
-    setTip("");
-    setDeck(shuffle(trimmed.slice()));
-    setFlipped(Array(n).fill(false));
-    setSortedTags([...trimmed].sort((a, b) => parseFloat(a) - parseFloat(b)));
-    setPhase("board");
-  };
-
-  const reset = () => {
-    setPhase("setup");
-    setDeck([]);
-    setFlipped([]);
-    setSortedTags([]);
-    setTip("");
-    window.setTimeout(() => inputRefs.current[0]?.focus(), 0);
-  };
-
-  const toggleFlip = (i: number) => {
-    setFlipped((prev) => {
-      const next = [...prev];
-      next[i] = !next[i];
-      return next;
-    });
-  };
-
-  const revealAll = () => setFlipped(Array(deck.length).fill(true));
-
-  /* ---------- 底部标签高亮 ---------- */
-  const tagHighlights = useMemo(() => {
-    const counts: Record<string, number> = {};
-    deck.forEach((v, i) => {
-      if (flipped[i]) counts[v] = (counts[v] || 0) + 1;
-    });
-    return sortedTags.map((v) => {
-      if ((counts[v] || 0) > 0) {
-        counts[v] -= 1;
-        return true;
-      }
-      return false;
-    });
-  }, [deck, flipped, sortedTags]);
-
-  useEffect(() => {
-    if (phase === "setup") inputRefs.current[0]?.focus();
-  }, [phase]);
-
-  const cols = gridCols(count);
-
-  return (
-    <>
-      <style>{CSS}</style>
-      <div className="rf-wrap">
-        {onBack && (
-          <button type="button" className="rf-back" onClick={onBack}>
-            ← 返回
-          </button>
-        )}
-
-        <div className="rf-app">
-          <h1 className="rf-title">随 机 翻 牌</h1>
-
-          {phase === "setup" ? (
-            <div>
-              <p className="rf-hint">设定卡片数量与随机范围，或手动填写数值</p>
-
-              <div className="rf-setup">
-                <div className="rf-group">
-                  <label htmlFor="rf-count">卡片数量</label>
-                  <input
-                    id="rf-count"
-                    type="number"
-                    min={1}
-                    max={MAX_COUNT}
-                    value={countText}
-                    onChange={handleCountChange}
-                    onBlur={handleCountBlur}
-                  />
-                </div>
-
-                <div className="rf-group">
-                  <label>随机范围</label>
-                  <input
-                    type="number"
-                    value={minText}
-                    onChange={(e) => setMinText(e.target.value)}
-                    placeholder="最小值"
-                  />
-                  <span className="rf-sep">~</span>
-                  <input
-                    type="number"
-                    value={maxText}
-                    onChange={(e) => setMaxText(e.target.value)}
-                    placeholder="最大值"
-                  />
-                  <button
-                    type="button"
-                    className="rf-mini"
-                    onClick={handleRandomFill}
-                  >
-                    随机填充
-                  </button>
-                </div>
-              </div>
-
-              <div
-                className="rf-inputs"
-                style={{ gridTemplateColumns: `repeat(${cols}, 1fr)` }}
-              >
-                {values.map((v, i) => (
-                  <input
-                    key={i}
-                    ref={(el) => {
-                      inputRefs.current[i] = el;
-                    }}
-                    type="text"
-                    inputMode="decimal"
-                    autoComplete="off"
-                    maxLength={12}
-                    placeholder={String(i + 1)}
-                    aria-label={`第 ${i + 1} 个数字`}
-                    value={v}
-                    onChange={(e) => handleValueChange(i, e.target.value)}
-                    onKeyDown={(e) => handleKeyDown(e, i)}
-                  />
-                ))}
-              </div>
-
-              <p className="rf-tip">{tip}</p>
-
-              <div className="rf-actions">
-                <button type="button" className="rf-primary" onClick={start}>
-                  开始
-                </button>
-                <button
-                  type="button"
-                  className="rf-ghost"
-                  onClick={handleClear}
-                >
-                  清空
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div>
-              <p className="rf-hint">点击卡片翻开，底部对应数值会高亮</p>
-
-              <div
-                className="rf-board"
-                style={{
-                  gridTemplateColumns: `repeat(${gridCols(deck.length)}, 1fr)`,
+  const cols = columns(count);
+  const grid = {
+    "--cols": cols,
+    "--small-cols": Math.min(cols, 4),
+  } as CSSProperties;
+  if (!deck.length)
+    return (
+      <form
+        className="setup panel"
+        onSubmit={(e) => {
+          e.preventDefault();
+          start();
+        }}
+        onChange={() => setError("")}
+      >
+        <div className="settings">
+          <div>
+            <label htmlFor="quantity">
+              卡片数量 <small>1 – 36</small>
+            </label>
+            <div className="stepper">
+              <button
+                type="button"
+                aria-label="减少一张"
+                disabled={count === 1}
+                onClick={() => {
+                  setError("");
+                  setQuantity(String(count - 1));
                 }}
               >
-                {deck.map((val, i) => (
-                  <div
-                    key={i}
-                    className={"rf-card" + (flipped[i] ? " rf-flipped" : "")}
-                    onClick={() => toggleFlip(i)}
-                  >
-                    <div className="rf-inner">
-                      <div className="rf-face rf-backface">{i + 1}</div>
-                      <div className="rf-face rf-front">{val}</div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="rf-tags">
-                {sortedTags.map((val, i) => (
-                  <div
-                    key={i}
-                    className={"rf-tag" + (tagHighlights[i] ? " rf-hl" : "")}
-                  >
-                    {val}
-                  </div>
-                ))}
-              </div>
-
-              <div className="rf-actions">
-                <button type="button" className="rf-ghost" onClick={revealAll}>
-                  全部翻开
-                </button>
-                <button type="button" className="rf-primary" onClick={reset}>
-                  重新开始
-                </button>
-              </div>
+                <Icon name="minus" />
+              </button>
+              <input
+                id="quantity"
+                inputMode="numeric"
+                value={quantity}
+                onChange={(e) =>
+                  setQuantity(e.target.value.replace(/\D/g, "").slice(0, 2))
+                }
+                onBlur={() => setQuantity(String(count))}
+              />
+              <button
+                type="button"
+                aria-label="增加一张"
+                disabled={count === MAX_COUNT}
+                onClick={() => {
+                  setError("");
+                  setQuantity(String(count + 1));
+                }}
+              >
+                <Icon name="plus" />
+              </button>
             </div>
-          )}
+          </div>
+          <div>
+            <label htmlFor="min">随机范围</label>
+            <div className="range">
+              <input
+                id="min"
+                aria-label="最小值"
+                inputMode="decimal"
+                value={min}
+                onChange={(e) => setMin(e.target.value)}
+                placeholder="最小值"
+              />
+              <span>至</span>
+              <input
+                aria-label="最大值"
+                inputMode="decimal"
+                value={max}
+                onChange={(e) => setMax(e.target.value)}
+                placeholder="最大值"
+              />
+            </div>
+          </div>
         </div>
+        <div className="numbers-head">
+          <label>
+            卡片数值{" "}
+            <small>
+              {filled} / {count}
+            </small>
+          </label>
+          <button
+            type="button"
+            className="fill press"
+            onClick={() => {
+              play("tap");
+              fill();
+            }}
+          >
+            <Icon name="shuffle" size={18} />
+            随机填充
+          </button>
+        </div>
+        <div className="inputs" style={grid}>
+          {values.slice(0, count).map((v, i) => (
+            <input
+              key={i}
+              ref={(el) => {
+                inputs.current[i] = el;
+              }}
+              inputMode="decimal"
+              autoComplete="off"
+              maxLength={12}
+              aria-label={`第 ${i + 1} 个数字`}
+              value={v}
+              placeholder={String(i + 1)}
+              onChange={(e) => setValues(values.with(i, e.target.value))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && i < count - 1) {
+                  e.preventDefault();
+                  inputs.current[i + 1]?.focus();
+                }
+              }}
+            />
+          ))}
+        </div>
+        <p role="status" className={error ? "error" : ""}>
+          {error || "可手动填写数字，全部留空将随机生成"}
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            className="press"
+            onClick={() => {
+              setValues(Array(MAX_COUNT).fill(""));
+              setError("");
+              inputs.current[0]?.focus();
+            }}
+          >
+            <Icon name="bin" size={19} />
+            清空
+          </button>
+          <button className="press primary">
+            开始翻牌
+            <Icon name="arrow" />
+          </button>
+        </div>
+      </form>
+    );
+
+  const revealed = open.filter(Boolean).length;
+  const complete = revealed === count;
+  const remaining = new Map<string, number>();
+  deck.forEach((v, i) => {
+    if (open[i]) remaining.set(v, (remaining.get(v) ?? 0) + 1);
+  });
+  const tags = [...deck]
+    .sort((a, b) => Number(a) - Number(b))
+    .map((value) => {
+      const n = remaining.get(value) || 0;
+      remaining.set(value, n - 1);
+      return { value, lit: n > 0 };
+    });
+
+  function toggle(i: number) {
+    play(!open[i] && revealed === count - 1 ? "win" : "flip");
+    setWave(false);
+    setOpen(open.with(i, !open[i]));
+  }
+
+  return (
+    <section className="table" key={round}>
+      <div className="progress">
+        <button
+          onClick={() => {
+            setDeck([]);
+            window.scrollTo(0, 0);
+          }}
+        >
+          <Icon name="edit" size={17} />
+          修改设置
+        </button>
+        <strong role="status">
+          {complete ? "全部翻开啦！" : "已翻开"} {revealed} / {count}
+        </strong>
       </div>
-    </>
+      <div className="cards" style={{ ...grid, maxWidth: cols * 145 }}>
+        {deck.map((v, i) => (
+          <button
+            key={i}
+            className="card"
+            aria-label={`第 ${i + 1} 张${open[i] ? "，" + v : ""}`}
+            aria-pressed={open[i]}
+            onClick={() => toggle(i)}
+            style={
+              {
+                "--deal": i * 18 + "ms",
+                "--lag": wave ? i * Math.min(55, 530 / count) + "ms" : "0ms",
+              } as CSSProperties
+            }
+          >
+            <span className="card-inner" aria-hidden>
+              <span className="side hidden-side">
+                <b>{i + 1}</b>
+                <span className="orbit">
+                  <Star />
+                </span>
+                <b>{i + 1}</b>
+              </span>
+              <span className="side number-side">
+                <b>♥</b>
+                <span style={{ fontSize: `min(32cqw, ${135 / v.length}cqw)` }}>
+                  {v}
+                </span>
+                <b>♥</b>
+              </span>
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="tags">
+        {tags.map(({ value, lit }, i) => (
+          <span key={i} className={lit ? "lit" : ""}>
+            {value}
+          </span>
+        ))}
+      </div>
+      <div className="actions">
+        <button className="press" onClick={() => deal(deck)}>
+          <Icon name="shuffle" size={20} />
+          重新洗牌
+        </button>
+        <button
+          className="press primary"
+          onClick={() => {
+            play(complete ? "flip" : "win");
+            setWave(true);
+            setOpen(Array(count).fill(!complete));
+          }}
+        >
+          {complete ? "全部盖回" : "全部翻开"}
+        </button>
+      </div>
+      {complete && <Celebrate />}
+    </section>
   );
 }
-
-const CSS = `
-.rf-wrap {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px 16px;
-  background: radial-gradient(circle at 30% 15%, #2b3a67 0%, #101423 65%);
-  color: #e8ecff;
-  font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-  -webkit-tap-highlight-color: transparent;
-  box-sizing: border-box;
-}
-.rf-wrap *, .rf-wrap *::before, .rf-wrap *::after { box-sizing: border-box; }
-.rf-app { width: 100%; max-width: 620px; text-align: center; }
-
-.rf-back {
-  position: fixed;
-  top: 16px;
-  left: 16px;
-  z-index: 20;
-  padding: 8px 14px;
-  border-radius: 10px;
-  background: rgba(255,255,255,.08);
-  border: 1px solid rgba(255,255,255,.16);
-  color: #dfe6ff;
-  font: inherit;
-  font-size: .85rem;
-  font-weight: 600;
-  cursor: pointer;
-  backdrop-filter: blur(8px);
-  transition: background .2s ease, transform .12s ease;
-}
-.rf-back:hover { background: rgba(255,255,255,.18); }
-.rf-back:active { transform: scale(.96); }
-
-.rf-title { font-size: 1.55rem; letter-spacing: 3px; margin: 0 0 8px; font-weight: 700; }
-.rf-hint { margin: 0 0 18px; font-size: .88rem; color: rgba(200,212,255,.62); line-height: 1.6; }
-
-.rf-setup { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; text-align: left; }
-.rf-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.rf-group label { font-size: .85rem; color: rgba(200,212,255,.7); min-width: 58px; }
-.rf-group input[type="number"] {
-  width: 86px;
-  padding: 8px 10px;
-  font-size: .95rem;
-  border-radius: 8px;
-  border: 1px solid rgba(255,255,255,.18);
-  background: rgba(255,255,255,.07);
-  color: #fff;
-  outline: none;
-  font-family: inherit;
-  transition: border-color .2s, background .2s;
-}
-.rf-group input[type="number"]:focus {
-  border-color: #6ea8ff;
-  background: rgba(110,168,255,.12);
-}
-.rf-sep { color: rgba(200,212,255,.5); }
-.rf-mini {
-  padding: 8px 14px;
-  font-size: .85rem;
-  border-radius: 8px;
-  background: rgba(110,168,255,.25);
-  color: #cfe0ff;
-  border: 1px solid rgba(110,168,255,.4);
-  cursor: pointer;
-  font-weight: 600;
-  font-family: inherit;
-  transition: background .2s, transform .12s;
-}
-.rf-mini:hover { background: rgba(110,168,255,.4); }
-.rf-mini:active { transform: scale(.97); }
-
-.rf-inputs { display: grid; gap: 10px; margin: 14px 0 10px; }
-.rf-inputs input {
-  width: 100%;
-  padding: 12px 8px;
-  font-size: 1.05rem;
-  font-family: inherit;
-  text-align: center;
-  border-radius: 12px;
-  border: 1px solid rgba(255,255,255,.18);
-  background: rgba(255,255,255,.07);
-  color: #fff;
-  outline: none;
-  transition: border-color .2s, background .2s, box-shadow .2s;
-}
-.rf-inputs input::placeholder { color: rgba(255,255,255,.25); }
-.rf-inputs input:focus {
-  border-color: #6ea8ff;
-  background: rgba(110,168,255,.15);
-  box-shadow: 0 0 0 3px rgba(110,168,255,.18);
-}
-
-.rf-tip { min-height: 1.2em; margin: 6px 0 12px; font-size: .85rem; color: #ff8b8b; }
-
-.rf-actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
-.rf-primary, .rf-ghost {
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-  border: none;
-  border-radius: 12px;
-  padding: 12px 24px;
-  transition: transform .15s, background .2s, box-shadow .2s;
-}
-.rf-primary:active, .rf-ghost:active { transform: scale(.97); }
-.rf-primary {
-  background: linear-gradient(135deg, #5b8dff, #8b5cf6);
-  color: #fff;
-  box-shadow: 0 8px 20px rgba(91,141,255,.35);
-}
-.rf-primary:hover { box-shadow: 0 10px 26px rgba(91,141,255,.5); }
-.rf-ghost {
-  background: rgba(255,255,255,.08);
-  color: #dfe6ff;
-  border: 1px solid rgba(255,255,255,.15);
-}
-.rf-ghost:hover { background: rgba(255,255,255,.16); }
-
-.rf-board { display: grid; gap: 10px; margin: 18px 0 6px; }
-.rf-card { aspect-ratio: 1 / 1; perspective: 1000px; cursor: pointer; }
-.rf-inner {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  transform-style: preserve-3d;
-  transition: transform .55s cubic-bezier(.4,.1,.2,1);
-}
-.rf-flipped .rf-inner { transform: rotateY(180deg); }
-.rf-card:not(.rf-flipped):hover .rf-inner { transform: scale(1.035); }
-
-.rf-face {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 6px;
-  border-radius: 14px;
-  font-size: clamp(1.15rem, 5vw, 1.9rem);
-  font-weight: 700;
-  text-align: center;
-  word-break: break-all;
-  user-select: none;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-  overflow: hidden;
-}
-.rf-backface {
-  background: linear-gradient(145deg, #3b4b8a, #212a4d);
-  border: 1px solid rgba(255,255,255,.16);
-  color: #9fb4ff;
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,.04), 0 6px 16px rgba(0,0,0,.35);
-}
-.rf-backface::after {
-  content: "";
-  position: absolute;
-  inset: 7px;
-  border-radius: 9px;
-  border: 1px dashed rgba(255,255,255,.13);
-}
-.rf-front {
-  transform: rotateY(180deg);
-  background: linear-gradient(145deg, #ffffff, #e3eaff);
-  color: #1b2340;
-  border: 1px solid rgba(255,255,255,.75);
-  box-shadow: 0 8px 22px rgba(0,0,0,.32);
-}
-
-.rf-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  justify-content: center;
-  margin: 16px 0 18px;
-  min-height: 36px;
-}
-.rf-tag {
-  padding: 6px 14px;
-  border-radius: 20px;
-  font-size: .95rem;
-  font-weight: 600;
-  background: rgba(255,255,255,.08);
-  border: 1px solid rgba(255,255,255,.15);
-  color: rgba(220,230,255,.55);
-  transition: all .3s ease;
-  word-break: break-all;
-  max-width: 100%;
-}
-.rf-hl {
-  background: linear-gradient(135deg, #5b8dff, #8b5cf6);
-  border-color: transparent;
-  color: #fff;
-  box-shadow: 0 4px 14px rgba(91,141,255,.45);
-  transform: translateY(-2px) scale(1.05);
-}
-`;
